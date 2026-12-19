@@ -5,12 +5,12 @@
 #include "graph_view.h"
 #include "history_store.h"
 #include "math_view.h"
+#include "ui_style.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
-#include <uxtheme.h>
 #include <windows.h>
 #include <windowsx.h>
 
@@ -52,7 +52,6 @@ constexpr int kLanguageComboId = 106;
 constexpr int kHistoryButtonId = 107;
 constexpr int kLogClearButtonId = 108;
 constexpr int kGraphButtonId = 109;
-constexpr int kInputFrameId = 110;
 constexpr int kAngleUnitButtonId = 111;
 constexpr int kLogEditId = 112;
 constexpr int kDropdownListId = 113;
@@ -1469,6 +1468,7 @@ class SolverApp {
             monitorInfo.rcWork.left + (monitorInfo.rcWork.right - monitorInfo.rcWork.left - windowWidth) / 2;
         const int windowY =
             monitorInfo.rcWork.top + (monitorInfo.rcWork.bottom - monitorInfo.rcWork.top - windowHeight) / 2;
+        // 有系统标题栏的窗口不启用 WS_EX_COMPOSITED；控件在客户区内自行双缓冲。
         window_ =
             CreateWindowExW(0, kWindowClass, L"方程求解器", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, windowX,
                             windowY, windowWidth, windowHeight, nullptr, nullptr, instance_, this);
@@ -1645,6 +1645,7 @@ class SolverApp {
     }
 
     void applyFontsToControls() {
+        updateViewScale();
         for (HWND control : {title_,
                              subtitle_,
                              languageCombo_,
@@ -1654,7 +1655,6 @@ class SolverApp {
                              angleUnitButton_,
                              hint_,
                              inputLabel_,
-                             inputFrame_,
                              input_,
                              syntaxTitle_,
                              syntax_,
@@ -1692,6 +1692,14 @@ class SolverApp {
             SendMessageW(graphCanvas_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         if (dropdownList_)
             SendMessageW(dropdownList_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
+    }
+
+    void updateViewScale() const {
+        for (HWND view : {syntax_, resultSummary_, process_, logEdit_})
+            if (view)
+                mathview::setScale(view, scaledReal(1));
+        if (graphCanvas_)
+            graphview::setScale(graphCanvas_, scaledReal(1));
     }
 
     void recreateFonts() {
@@ -1760,8 +1768,6 @@ class SolverApp {
         hint_ = makeControl(L"STATIC", L"", SS_LEFT);
         SendMessageW(hint_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         inputLabel_ = makeControl(L"STATIC", L"输入原方程 / 方程组", SS_LEFT);
-        inputFrame_ = makeControl(L"BUTTON", L"", BS_OWNERDRAW, kInputFrameId);
-        EnableWindow(inputFrame_, FALSE);
         input_ = makeControl(L"EDIT", kTypes[0].example,
                              ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP, kEquationInputId);
         SendMessageW(input_, EM_SETLIMITTEXT, 4096, 0);
@@ -1802,8 +1808,9 @@ class SolverApp {
         lastSolvedInput_.clear();
         methodSectionsZh_ = {L"输入原式后点击“开始求解”。"};
         initializeHistory();
-        updateLanguage();
+        updateViewScale();
         applyTheme();
+        updateLanguage();
         layoutControls();
         SetFocus(input_);
     }
@@ -2052,29 +2059,6 @@ class SolverApp {
         EnableWindow(logImportButton_, historyReady_);
     }
 
-    void applyLogTheme() {
-        if (!logWindow_)
-            return;
-        const BOOL enabled = darkMode_ ? TRUE : FALSE;
-        DwmSetWindowAttribute(logWindow_, kImmersiveDarkModeAttribute, &enabled, sizeof(enabled));
-        const COLORREF captionColor = darkMode_ ? RGB(15, 17, 24) : RGB(255, 255, 255);
-        const COLORREF captionTextColor = darkMode_ ? RGB(245, 247, 250) : RGB(25, 28, 34);
-        DwmSetWindowAttribute(logWindow_, kCaptionColorAttribute, &captionColor, sizeof(captionColor));
-        DwmSetWindowAttribute(logWindow_, kCaptionTextColorAttribute, &captionTextColor,
-                              sizeof(captionTextColor));
-        const DWORD roundPreference = 2;
-        DwmSetWindowAttribute(logWindow_, kWindowCornerPreferenceAttribute, &roundPreference,
-                              sizeof(roundPreference));
-        const wchar_t* explorer = darkMode_ ? L"DarkMode_Explorer" : L"Explorer";
-        SetWindowTheme(logWindow_, explorer, nullptr);
-        mathview::setDarkMode(logEdit_, darkMode_);
-        SetWindowTheme(logClearButton_, explorer, nullptr);
-        SetWindowTheme(logImportButton_, explorer, nullptr);
-        SetWindowTheme(logExportButton_, explorer, nullptr);
-        RedrawWindow(logWindow_, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-
     void showHistoryWindow() {
         if (logWindow_) {
             ShowWindow(logWindow_, SW_RESTORE);
@@ -2118,7 +2102,9 @@ class SolverApp {
         SendMessageW(logExportButton_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         SendMessageW(logWindow_, WM_SIZE, 0, 0);
         updateHistoryWindow();
-        applyLogTheme();
+        mathview::setScale(logEdit_, scaledReal(1));
+        mathview::setDarkMode(logEdit_, darkMode_);
+        applyWindowChrome(logWindow_);
         ShowWindow(logWindow_, SW_SHOW);
         UpdateWindow(logWindow_);
     }
@@ -2191,24 +2177,6 @@ class SolverApp {
         graphview::setData(graphCanvas_, request);
     }
 
-    void applyGraphTheme() {
-        if (!graphWindow_)
-            return;
-        const BOOL enabled = darkMode_ ? TRUE : FALSE;
-        DwmSetWindowAttribute(graphWindow_, kImmersiveDarkModeAttribute, &enabled, sizeof(enabled));
-        const COLORREF captionColor = darkMode_ ? RGB(15, 17, 24) : RGB(255, 255, 255);
-        const COLORREF captionTextColor = darkMode_ ? RGB(245, 247, 250) : RGB(25, 28, 34);
-        DwmSetWindowAttribute(graphWindow_, kCaptionColorAttribute, &captionColor, sizeof(captionColor));
-        DwmSetWindowAttribute(graphWindow_, kCaptionTextColorAttribute, &captionTextColor,
-                              sizeof(captionTextColor));
-        const DWORD roundPreference = 2;
-        DwmSetWindowAttribute(graphWindow_, kWindowCornerPreferenceAttribute, &roundPreference,
-                              sizeof(roundPreference));
-        graphview::setDarkMode(graphCanvas_, darkMode_);
-        RedrawWindow(graphWindow_, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-
     void showGraphWindow() {
         if (!graphEnabled_)
             return;
@@ -2238,7 +2206,8 @@ class SolverApp {
         MoveWindow(graphCanvas_, scaled(14), scaled(14), client.right - scaled(28),
                    client.bottom - scaled(28), TRUE);
         updateGraphView();
-        applyGraphTheme();
+        graphview::setScale(graphCanvas_, scaledReal(1));
+        applyWindowChrome(graphWindow_);
         ShowWindow(graphWindow_, SW_SHOW);
         UpdateWindow(graphWindow_);
     }
@@ -2267,7 +2236,9 @@ class SolverApp {
         const int width = std::max(anchorWidth, kind == DropdownKind::Type ? scaled(210) : anchorWidth);
         const int rowHeight = scaled(36);
         const int visibleRows = std::min(8, static_cast<int>(items.size()));
-        const int height = visibleRows * rowHeight + scaled(4);
+        // 顶底留出圆角的弧线，避免首末行选中底色或滚动条盖住蓝色外边框。
+        const int inset = scaled(2);
+        const int height = visibleRows * rowHeight + 2 * scaled(ui::kRadius);
         MONITORINFO monitor{};
         monitor.cbSize = sizeof(monitor);
         GetMonitorInfoW(MonitorFromRect(&anchorRect, MONITOR_DEFAULTTONEAREST), &monitor);
@@ -2285,7 +2256,7 @@ class SolverApp {
         // 弹出框归属按钮所在窗口，复用题型选择框的绘制和交互。
         const HWND owner = GetAncestor(anchor, GA_ROOT);
         dropdownWindow_ =
-            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kDropdownWindowClass, L"",
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_COMPOSITED, kDropdownWindowClass, L"",
                             WS_POPUP | WS_CLIPCHILDREN, x, y, width, height, owner, nullptr, instance_, this);
         if (!dropdownWindow_) {
             dropdownKind_ = DropdownKind::None;
@@ -2297,8 +2268,8 @@ class SolverApp {
             static_cast<int>(items.size()) > visibleRows ? scaled(kDropdownScrollbarWidth) : 0;
         dropdownList_ = CreateWindowExW(
             0, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT, scaled(2),
-            scaled(2), width - scaled(4) - scrollbarWidth, height - scaled(4), dropdownWindow_,
+            WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT, inset,
+            scaled(ui::kRadius), width - 2 * inset - scrollbarWidth, visibleRows * rowHeight, dropdownWindow_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDropdownListId)), instance_, nullptr);
         SendMessageW(dropdownList_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         SendMessageW(dropdownList_, LB_SETITEMHEIGHT, 0, rowHeight);
@@ -2307,8 +2278,11 @@ class SolverApp {
         SendMessageW(dropdownList_, LB_SETCURSEL, dropdownSelectedIndex_, 0);
         SendMessageW(dropdownList_, LB_SETTOPINDEX, std::max(0, dropdownSelectedIndex_ - visibleRows / 2), 0);
         SetWindowSubclass(dropdownList_, DropdownListProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scaled(10), scaled(10));
-        SetWindowRgn(dropdownWindow_, region, TRUE);
+        // 只有浮动窗口需要裁掉覆盖桌面的四角。成功后区域的所有权转交系统。
+        const int diameter = scaled(2 * ui::kRadius);
+        HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if (region && !SetWindowRgn(dropdownWindow_, region, FALSE))
+            DeleteObject(region);
         ShowWindow(dropdownWindow_, SW_SHOWNORMAL);
         SetFocus(dropdownList_);
         InvalidateRect(anchor, nullptr, TRUE);
@@ -2338,8 +2312,9 @@ class SolverApp {
     RECT dropdownScrollbarRect(HWND hwnd) const {
         RECT client{};
         GetClientRect(hwnd, &client);
-        return {client.right - scaled(kDropdownScrollbarWidth) - scaled(2), scaled(2),
-                client.right - scaled(2), client.bottom - scaled(2)};
+        const int inset = scaled(ui::kRadius);
+        return {client.right - scaled(kDropdownScrollbarWidth) - scaled(2), inset, client.right - scaled(2),
+                client.bottom - inset};
     }
 
     RECT dropdownThumbRect(HWND hwnd) const {
@@ -2363,30 +2338,20 @@ class SolverApp {
         if (dropdownMaxTopIndex() == 0)
             return;
         const RECT bar = dropdownScrollbarRect(hwnd);
-        HBRUSH trackBrush = CreateSolidBrush(darkMode_ ? RGB(27, 30, 36) : RGB(250, 250, 250));
-        FillRect(dc, &bar, trackBrush);
-        DeleteObject(trackBrush);
-
-        const COLORREF accent = darkMode_ ? RGB(155, 160, 168) : RGB(105, 108, 112);
-        HPEN pen = CreatePen(PS_SOLID, 1, accent);
-        HBRUSH brush = CreateSolidBrush(accent);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        const int centerX = bar.left + (bar.right - bar.left) / 2;
-        POINT up[]{{centerX, bar.top + scaled(4)},
-                   {centerX - scaled(4), bar.top + scaled(10)},
-                   {centerX + scaled(4), bar.top + scaled(10)}};
-        POINT down[]{{centerX - scaled(4), bar.bottom - scaled(10)},
-                     {centerX + scaled(4), bar.bottom - scaled(10)},
-                     {centerX, bar.bottom - scaled(4)}};
-        Polygon(dc, up, 3);
-        Polygon(dc, down, 3);
         const RECT thumb = dropdownThumbRect(hwnd);
-        RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, scaled(8), scaled(8));
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(brush);
-        DeleteObject(pen);
+        ui::drawScrollbar(dc, bar, &thumb, darkMode_, scaledReal(1));
+    }
+
+    void drawDropdown(HWND hwnd, HDC dc) const {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (IsRectEmpty(&client))
+            return;
+        ui::BufferedPaint buffer(dc, client);
+        FillRect(buffer.dc(), &client, backgroundBrush_);
+        ui::drawBox(buffer.dc(), client, scaledReal(ui::kRadius), ui::popupColor(darkMode_),
+                    RGB(39, 126, 255), static_cast<float>(scaled(2)));
+        drawDropdownScrollbar(hwnd, buffer.dc());
     }
 
     bool dropdownItemEnabled(int index) const {
@@ -2513,12 +2478,10 @@ class SolverApp {
             SetWindowTextW(logImportButton_, localize(L"导入日志", L"Import history").c_str());
             SetWindowTextW(logExportButton_, localize(L"导出日志", L"Export history").c_str());
             updateHistoryWindow();
-            applyLogTheme();
         }
         if (graphWindow_) {
             SetWindowTextW(graphWindow_, localize(L"方程图像", L"Equation Graph").c_str());
             updateGraphView();
-            applyGraphTheme();
         }
         RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
@@ -2695,68 +2658,74 @@ class SolverApp {
         SetFocus(input_);
     }
 
-    void recreateBrushes() {
-        if (backgroundBrush_)
-            DeleteObject(backgroundBrush_);
-        if (panelBrush_)
-            DeleteObject(panelBrush_);
-        backgroundBrush_ = CreateSolidBrush(darkMode_ ? RGB(25, 27, 36) : RGB(244, 245, 247));
-        panelBrush_ = CreateSolidBrush(darkMode_ ? RGB(36, 39, 51) : RGB(255, 255, 255));
+    void applyWindowChrome(HWND hwnd) const {
+        const BOOL enabled = darkMode_;
+        const COLORREF caption = darkMode_ ? RGB(15, 17, 24) : RGB(255, 255, 255);
+        const COLORREF text = darkMode_ ? RGB(245, 247, 250) : RGB(25, 28, 34);
+        const HRESULT theme =
+            DwmSetWindowAttribute(hwnd, kImmersiveDarkModeAttribute, &enabled, sizeof(enabled));
+        // 仅在系统支持标题栏背景色时指定文字颜色，防止白底白字。其他系统沿用原生配色。
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kCaptionColorAttribute, &caption, sizeof(caption)))) {
+            const DWORD roundPreference = 2;
+            DwmSetWindowAttribute(hwnd, kWindowCornerPreferenceAttribute, &roundPreference,
+                                  sizeof(roundPreference));
+            if (FAILED(DwmSetWindowAttribute(hwnd, kCaptionTextColorAttribute, &text, sizeof(text)))) {
+                const COLORREF systemDefault = 0xFFFFFFFF;
+                DwmSetWindowAttribute(hwnd, kCaptionColorAttribute, &systemDefault, sizeof(systemDefault));
+            }
+        } else if (SUCCEEDED(theme) && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+            // Windows 10 可能缓存旧的标题栏底色，等到切换焦点后才更新。
+            // 只通知非客户区刷新，先抑制过渡绘制，再按实际激活状态绘制，不改变焦点。
+            const BOOL active = GetActiveWindow() == hwnd;
+            SendMessageW(hwnd, WM_NCACTIVATE, !active, -1);
+            SendMessageW(hwnd, WM_NCACTIVATE, active, 0);
+        }
     }
 
     void applyTheme() {
-        closeDropdown();
-        recreateBrushes();
-        const BOOL enabled = darkMode_ ? TRUE : FALSE;
-        DwmSetWindowAttribute(window_, kImmersiveDarkModeAttribute, &enabled, sizeof(enabled));
-        const COLORREF captionColor = darkMode_ ? RGB(15, 17, 24) : RGB(255, 255, 255);
-        const COLORREF captionTextColor = darkMode_ ? RGB(245, 247, 250) : RGB(25, 28, 34);
-        DwmSetWindowAttribute(window_, kCaptionColorAttribute, &captionColor, sizeof(captionColor));
-        DwmSetWindowAttribute(window_, kCaptionTextColorAttribute, &captionTextColor,
-                              sizeof(captionTextColor));
-        const DWORD roundPreference = 2;
-        DwmSetWindowAttribute(window_, kWindowCornerPreferenceAttribute, &roundPreference,
-                              sizeof(roundPreference));
-        const wchar_t* explorer = darkMode_ ? L"DarkMode_Explorer" : L"Explorer";
-        SetWindowTheme(window_, explorer, nullptr);
-        const std::array<HWND, 11> themed{typeCombo_,   angleUnitButton_, languageCombo_, inputFrame_,
-                                          input_,       exampleButton_,   clearButton_,   solveButton_,
-                                          graphButton_, historyButton_,   themeButton_};
-        for (HWND control : themed)
-            SetWindowTheme(control, explorer, nullptr);
-        SetWindowTheme(typeCombo_, darkMode_ ? L"DarkMode_CFD" : L"CFD", nullptr);
-        SetWindowTheme(angleUnitButton_, darkMode_ ? L"DarkMode_CFD" : L"CFD", nullptr);
-        SetWindowTheme(languageCombo_, darkMode_ ? L"DarkMode_CFD" : L"CFD", nullptr);
-        mathview::setDarkMode(syntax_, darkMode_);
-        mathview::setDarkMode(resultSummary_, darkMode_);
-        mathview::setDarkMode(process_, darkMode_);
-        applyLogTheme();
-        applyGraphTheme();
-        InvalidateRect(window_, nullptr, TRUE);
-        for (HWND control : themed)
-            InvalidateRect(control, nullptr, TRUE);
-        for (HWND button : methodButtons_)
-            InvalidateRect(button, nullptr, TRUE);
-        RedrawWindow(window_, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        DwmFlush();
+        // 先同步所有视图的状态，不在中途重画、改动布局或重置输入及滚动位置。
+        // 按钮均为自绘；无边框编辑框和静态标签从 WM_CTLCOLOR 读取同一套颜色。
+        auto replaceBrush = [](HBRUSH& brush, COLORREF color) {
+            if (HBRUSH next = CreateSolidBrush(color)) {
+                if (brush)
+                    DeleteObject(brush);
+                brush = next;
+            }
+        };
+        replaceBrush(backgroundBrush_, ui::backgroundColor(darkMode_));
+        replaceBrush(panelBrush_, ui::panelColor(darkMode_));
+        replaceBrush(popupBrush_, ui::popupColor(darkMode_));
+        for (HWND view : {syntax_, resultSummary_, process_, logEdit_})
+            if (view)
+                mathview::setDarkMode(view, darkMode_);
+        if (graphCanvas_)
+            graphview::setDarkMode(graphCanvas_, darkMode_);
+
+        // 顶层窗口之间不是父子关系。统一标记后，在同一次消息处理内提交各窗口的整棵控件树。
+        const std::array<HWND, 4> roots{window_, logWindow_, graphWindow_, dropdownWindow_};
+        for (HWND root : roots) {
+            if (!root)
+                continue;
+            if (root != dropdownWindow_)
+                applyWindowChrome(root);
+            RedrawWindow(root, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+        for (HWND root : roots)
+            if (root && IsWindowVisible(root) && !IsIconic(root))
+                RedrawWindow(root, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
-    void roundControl(HWND control, int radius) {
-        if (!control || !IsWindowVisible(control))
-            return;
-        RECT rect{};
-        GetClientRect(control, &rect);
-        HRGN region = CreateRoundRectRgn(0, 0, rect.right + 1, rect.bottom + 1, radius, radius);
-        SetWindowRgn(control, region, TRUE);
-    }
-
-    std::wstring splitSummaryBeforeSecondRoot(const std::wstring& summary) const {
+    std::wstring splitLongSummary(const std::wstring& summary) const {
         const wchar_t variable =
             lastVariableContext_.variableCount > 0 ? lastVariableContext_.variables[0] : L'x';
         size_t position = summary.find(std::wstring(1, variable) + L"₂");
+        // 四个根尽量按每行两个排列，避免切换解法后最后一个根号与负号分离。
+        if (!lastGraphSystem2_ && lastVariableContext_.variableCount == 1 &&
+            summary.find(std::wstring(1, variable) + L"₄") != std::wstring::npos) {
+            const size_t third = summary.find(std::wstring(1, variable) + L"₃");
+            if (third != std::wstring::npos)
+                position = third;
+        }
         if (position == std::wstring::npos)
             position = summary.find(std::wstring(1, variable) + L"2");
         if (position == std::wstring::npos)
@@ -2790,39 +2759,39 @@ class SolverApp {
         const int rightX = margin + leftWidth + scaled(24);
         const int rightWidth = std::max(scaled(320), width - rightX - margin);
 
-        MoveWindow(title_, margin, scaled(20), scaled(520), scaled(38), TRUE);
+        MoveWindow(title_, margin, scaled(20), scaled(520), scaled(38), FALSE);
         MoveWindow(subtitle_, margin, scaled(58), std::max(scaled(280), width - 2 * margin - scaled(245)),
-                   scaled(23), TRUE);
-        MoveWindow(languageCombo_, width - margin - scaled(210), scaled(24), scaled(138), scaled(34), TRUE);
-        MoveWindow(themeButton_, width - margin - scaled(62), scaled(26), scaled(62), scaled(30), TRUE);
-        MoveWindow(typeLabel_, margin, scaled(101), scaled(70), scaled(25), TRUE);
+                   scaled(23), FALSE);
+        MoveWindow(languageCombo_, width - margin - scaled(210), scaled(24), scaled(138), scaled(34), FALSE);
+        MoveWindow(themeButton_, width - margin - scaled(62), scaled(26), scaled(62), scaled(30), FALSE);
+        MoveWindow(typeLabel_, margin, scaled(101), scaled(70), scaled(25), FALSE);
         MoveWindow(typeCombo_, margin + scaled(72), scaled(96),
-                   std::max(scaled(130), leftWidth - scaled(218)), scaled(34), TRUE);
+                   std::max(scaled(130), leftWidth - scaled(218)), scaled(34), FALSE);
         MoveWindow(angleUnitButton_, margin + leftWidth - scaled(134), scaled(96), scaled(134), scaled(34),
-                   TRUE);
-        MoveWindow(hint_, margin, scaled(136), leftWidth, scaled(24), TRUE);
-        MoveWindow(inputLabel_, margin, scaled(171), leftWidth, scaled(24), TRUE);
-        MoveWindow(inputFrame_, margin, scaled(198), leftWidth, scaled(156), TRUE);
-        MoveWindow(input_, margin + scaled(8), scaled(205), leftWidth - scaled(16), scaled(142), TRUE);
-        MoveWindow(syntaxTitle_, margin, scaled(376), leftWidth, scaled(24), TRUE);
+                   FALSE);
+        MoveWindow(hint_, margin, scaled(136), leftWidth, scaled(24), FALSE);
+        MoveWindow(inputLabel_, margin, scaled(171), leftWidth, scaled(24), FALSE);
+        inputBounds_ = {margin, scaled(198), margin + leftWidth, scaled(198) + scaled(156)};
+        MoveWindow(input_, margin + scaled(8), scaled(205), leftWidth - scaled(16), scaled(142), FALSE);
+        MoveWindow(syntaxTitle_, margin, scaled(376), leftWidth, scaled(24), FALSE);
         const int buttonY = height - scaled(62);
         MoveWindow(syntax_, margin, scaled(403), leftWidth, std::max(scaled(122), buttonY - scaled(415)),
-                   TRUE);
-        MoveWindow(exampleButton_, margin, buttonY, scaled(116), scaled(36), TRUE);
-        MoveWindow(clearButton_, margin + scaled(128), buttonY, scaled(90), scaled(36), TRUE);
+                   FALSE);
+        MoveWindow(exampleButton_, margin, buttonY, scaled(116), scaled(36), FALSE);
+        MoveWindow(clearButton_, margin + scaled(128), buttonY, scaled(90), scaled(36), FALSE);
         MoveWindow(solveButton_, margin + scaled(232), buttonY,
-                   std::max(scaled(118), leftWidth - scaled(232)), scaled(36), TRUE);
+                   std::max(scaled(118), leftWidth - scaled(232)), scaled(36), FALSE);
 
         MoveWindow(resultTitle_, rightX, scaled(101), std::max(scaled(90), rightWidth - scaled(240)),
-                   scaled(27), TRUE);
+                   scaled(27), FALSE);
         MoveWindow(graphButton_, rightX + rightWidth - scaled(226), scaled(94), scaled(100), scaled(34),
-                   TRUE);
+                   FALSE);
         MoveWindow(historyButton_, rightX + rightWidth - scaled(118), scaled(94), scaled(118), scaled(34),
-                   TRUE);
+                   FALSE);
         std::wstring displayedSummary = localizedSolverOutput(lastSummaryZh_);
         bool twoLineSummary = naturalSummaryWidth > rightWidth;
         if (twoLineSummary) {
-            displayedSummary = splitSummaryBeforeSecondRoot(displayedSummary);
+            displayedSummary = splitLongSummary(displayedSummary);
             SetWindowTextW(resultSummary_, displayedSummary.c_str());
         }
         const bool expandedExactSummary = displayedSummary.find(L'∛') != std::wstring::npos ||
@@ -2851,113 +2820,77 @@ class SolverApp {
             summaryHeight =
                 std::max(scaled(62), mathview::requiredHeight(resultSummary_, summaryWidth, maxSummaryLines));
         }
-        MoveWindow(resultSummary_, rightX, scaled(135), summaryWidth, summaryHeight, TRUE);
+        MoveWindow(resultSummary_, rightX, scaled(135), summaryWidth, summaryHeight, FALSE);
         const bool multiple = methodSectionsZh_.size() > 1;
         int processTop = scaled(135) + summaryHeight + scaled(8);
         if (!lastApproximationZh_.empty()) {
             MoveWindow(approximation_, rightX + scaled(4), processTop, rightWidth - scaled(8), scaled(24),
-                       TRUE);
+                       FALSE);
             processTop += scaled(28);
         }
         if (multiple) {
             MoveWindow(methodLabel_, rightX + scaled(4), processTop + scaled(5), scaled(62), scaled(36),
-                       TRUE);
+                       FALSE);
             for (int i = 0; i < 3; ++i)
                 MoveWindow(methodButtons_[i], rightX + scaled(68 + i * 52), processTop, scaled(42),
-                           scaled(42), TRUE);
+                           scaled(42), FALSE);
             processTop += scaled(50);
         }
         MoveWindow(process_, rightX, processTop, rightWidth,
-                   std::max(scaled(150), height - processTop - scaled(26)), TRUE);
+                   std::max(scaled(150), height - processTop - scaled(26)), FALSE);
 
-        for (HWND control :
-             {typeCombo_, angleUnitButton_, languageCombo_, inputFrame_, exampleButton_, clearButton_,
-              solveButton_, graphButton_, historyButton_, resultSummary_, process_})
-            roundControl(control, scaled(18));
-
-        // MoveWindow redraws each child, but it does not reliably erase every pixel that belonged to
-        // the child's old rounded region.  Redrawing the parent and all children prevents ghost
-        // scrollbars and detached drop-down arrows after any layout update.
+        // 仅在所有控件移动完毕后统一刷新，防止旧位置留下滚动条或箭头。
         RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
     void drawOwnerButton(const DRAWITEMSTRUCT& item) {
-        HDC dc = item.hDC;
         RECT rect = item.rcItem;
+        if (IsRectEmpty(&rect))
+            return;
+        ui::BufferedPaint buffer(item.hDC, rect);
+        HDC dc = buffer.dc();
+        SelectObject(dc, GetCurrentObject(item.hDC, OBJ_FONT));
         SetBkMode(dc, TRANSPARENT);
-        const Gdiplus::Color parentColor(255, darkMode_ ? 25 : 244, darkMode_ ? 27 : 245,
-                                         darkMode_ ? 36 : 247);
-        Gdiplus::Graphics graphics(dc);
-        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::SolidBrush parentBrush(parentColor);
-        graphics.FillRectangle(&parentBrush, 0, 0, rect.right, rect.bottom);
+        FillRect(dc, &rect, backgroundBrush_);
         if (item.CtlID == kThemeButtonId) {
-            const Gdiplus::Color trackColor =
-                darkMode_ ? Gdiplus::Color(255, 22, 134, 255) : Gdiplus::Color(255, 194, 198, 204);
-            Gdiplus::SolidBrush trackBrush(trackColor);
-            Gdiplus::GraphicsPath path;
-            const Gdiplus::REAL diameterPath = static_cast<Gdiplus::REAL>(rect.bottom);
-            path.AddArc(0.0f, 0.0f, diameterPath, diameterPath, 90.0f, 180.0f);
-            path.AddArc(static_cast<Gdiplus::REAL>(rect.right - rect.bottom), 0.0f, diameterPath,
-                        diameterPath, 270.0f, 180.0f);
-            path.CloseFigure();
-            graphics.FillPath(&trackBrush, &path);
-            const int diameter = rect.bottom - scaled(6);
-            const int left = darkMode_ ? rect.right - diameter - scaled(3) : scaled(3);
-            Gdiplus::SolidBrush knobBrush(Gdiplus::Color(255, 255, 255, 255));
-            graphics.FillEllipse(&knobBrush, left, scaled(3), diameter, diameter);
+            const int inset = scaled(3);
+            const int diameter = rect.bottom - 2 * inset;
+            const int left = darkMode_ ? rect.right - diameter - inset : inset;
+            ui::drawBox(dc, rect, rect.bottom / 2.0f, darkMode_ ? RGB(22, 134, 255) : RGB(194, 198, 204), 0,
+                        0);
+            RECT knob{left, inset, left + diameter, inset + diameter};
+            ui::drawBox(dc, knob, diameter / 2.0f, RGB(255, 255, 255), 0, 0);
             SetTextColor(dc, darkMode_ ? RGB(22, 134, 255) : RGB(105, 110, 118));
             RECT glyph{left, scaled(3), left + diameter, scaled(3) + diameter};
             DrawTextW(dc, darkMode_ ? L"☾" : L"☀", -1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return;
         }
         if (item.CtlID < kMethodButtonBaseId || item.CtlID >= kMethodButtonBaseId + 3) {
-            const bool inputFrame = item.CtlID == kInputFrameId;
             const bool optionBox = item.CtlID == kTypeComboId || item.CtlID == kAngleUnitButtonId ||
                                    item.CtlID == kLanguageComboId;
             const bool optionExpanded = optionBox && dropdownWindow_ && dropdownAnchor_ == item.hwndItem;
-            const bool disabled = !inputFrame && (item.itemState & ODS_DISABLED) != 0;
+            const bool disabled = (item.itemState & ODS_DISABLED) != 0;
             const bool pressed = (item.itemState & ODS_SELECTED) != 0;
             const bool focused = (item.itemState & ODS_FOCUS) != 0;
             const bool primary = item.CtlID == kSolveButtonId;
-            COLORREF fill = primary ? RGB(63, 104, 238) : (darkMode_ ? RGB(45, 49, 63) : RGB(255, 255, 255));
-            COLORREF border =
-                primary ? RGB(63, 104, 238) : (darkMode_ ? RGB(73, 79, 94) : RGB(205, 211, 220));
+            COLORREF fill = primary ? ui::kAccent : (darkMode_ ? RGB(45, 49, 63) : RGB(255, 255, 255));
+            COLORREF border = primary ? ui::kAccent : ui::borderColor(darkMode_);
             COLORREF foreground =
                 primary ? RGB(255, 255, 255) : (darkMode_ ? RGB(232, 236, 242) : RGB(30, 42, 56));
             if (optionBox)
                 fill = darkMode_ ? RGB(39, 43, 55) : RGB(255, 255, 255);
             if (pressed)
                 fill = primary ? RGB(48, 86, 211) : (darkMode_ ? RGB(57, 62, 78) : RGB(235, 239, 246));
-            if (inputFrame) {
-                fill = darkMode_ ? RGB(36, 39, 51) : RGB(255, 255, 255);
-                border = darkMode_ ? RGB(70, 76, 87) : RGB(205, 211, 220);
-            }
             if (disabled) {
                 fill = darkMode_ ? RGB(38, 41, 51) : RGB(235, 237, 241);
                 border = darkMode_ ? RGB(55, 59, 70) : RGB(220, 223, 229);
                 foreground = darkMode_ ? RGB(105, 111, 124) : RGB(145, 151, 162);
             } else if (focused || optionExpanded) {
-                border = RGB(63, 104, 238);
+                border = ui::kAccent;
             }
-            const Gdiplus::REAL left = scaledReal(1.0);
-            const Gdiplus::REAL top = scaledReal(1.0);
-            const Gdiplus::REAL right = static_cast<Gdiplus::REAL>(rect.right) - scaledReal(2.0);
-            const Gdiplus::REAL bottom = static_cast<Gdiplus::REAL>(rect.bottom) - scaledReal(2.0);
-            const Gdiplus::REAL diameter = optionBox ? scaledReal(8.0) : scaledReal(18.0);
-            Gdiplus::GraphicsPath path;
-            path.AddArc(left, top, diameter, diameter, 180.0f, 90.0f);
-            path.AddArc(right - diameter, top, diameter, diameter, 270.0f, 90.0f);
-            path.AddArc(right - diameter, bottom - diameter, diameter, diameter, 0.0f, 90.0f);
-            path.AddArc(left, bottom - diameter, diameter, diameter, 90.0f, 90.0f);
-            path.CloseFigure();
-            Gdiplus::SolidBrush fillBrush(
-                Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-            graphics.FillPath(&fillBrush, &path);
-            Gdiplus::Pen borderPen(
-                Gdiplus::Color(255, GetRValue(border), GetGValue(border), GetBValue(border)),
-                (focused || optionExpanded) ? 1.8f : 1.0f);
-            graphics.DrawPath(&borderPen, &path);
+            const float stroke = (focused || optionExpanded) ? std::max(2.0f, std::round(scaledReal(1.8)))
+                                                             : ui::strokeWidth(scaledReal(1));
+            ui::drawBox(dc, rect, scaledReal(ui::kRadius), fill, border, stroke);
             wchar_t label[128]{};
             GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
             SetTextColor(dc, foreground);
@@ -2981,25 +2914,23 @@ class SolverApp {
                     arrow[1] = {centerX + halfWidth, centerY - halfHeight};
                     arrow[2] = {centerX, centerY + halfHeight};
                 }
-                Gdiplus::SolidBrush arrowBrush(
-                    Gdiplus::Color(255, GetRValue(foreground), GetGValue(foreground), GetBValue(foreground)));
+                Gdiplus::Graphics graphics(dc);
+                ui::smooth(graphics);
+                Gdiplus::SolidBrush arrowBrush(ui::color(foreground));
                 graphics.FillPolygon(&arrowBrush, arrow, 3);
-            } else if (!inputFrame) {
+            } else {
                 DrawTextW(dc, label, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             return;
         }
         const int index = static_cast<int>(item.CtlID) - kMethodButtonBaseId;
         const bool selected = index == selectedMethod_;
-        const COLORREF fill =
-            selected ? RGB(63, 104, 238) : (darkMode_ ? RGB(45, 49, 63) : RGB(238, 240, 245));
+        const COLORREF fill = selected ? ui::kAccent : (darkMode_ ? RGB(45, 49, 63) : RGB(238, 240, 245));
         const COLORREF foreground =
             selected ? RGB(255, 255, 255) : (darkMode_ ? RGB(232, 236, 242) : RGB(30, 34, 42));
-        Gdiplus::SolidBrush circleBrush(
-            Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-        graphics.FillEllipse(&circleBrush, scaledReal(1.5), scaledReal(1.5),
-                             static_cast<Gdiplus::REAL>(rect.right) - scaledReal(3.0),
-                             static_cast<Gdiplus::REAL>(rect.bottom) - scaledReal(3.0));
+        RECT circle = rect;
+        InflateRect(&circle, -scaled(1), -scaled(1));
+        ui::drawBox(dc, circle, (circle.bottom - circle.top) / 2.0f, fill, 0, 0);
         SetTextColor(dc, foreground);
         const std::wstring number = std::to_wstring(index + 1);
         DrawTextW(dc, number.c_str(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -3024,8 +2955,8 @@ class SolverApp {
                 return FALSE;
             const bool enabled = dropdownItemEnabled(static_cast<int>(item->itemID));
             const bool selected = enabled && (item->itemState & ODS_SELECTED) != 0;
-            const COLORREF background = selected ? (darkMode_ ? RGB(59, 79, 116) : RGB(224, 235, 255))
-                                                 : (darkMode_ ? RGB(57, 59, 70) : RGB(255, 255, 255));
+            const COLORREF background =
+                selected ? (darkMode_ ? RGB(59, 79, 116) : RGB(224, 235, 255)) : ui::popupColor(darkMode_);
             HBRUSH brush = CreateSolidBrush(background);
             FillRect(item->hDC, &item->rcItem, brush);
             DeleteObject(brush);
@@ -3043,34 +2974,19 @@ class SolverApp {
         }
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wParam);
-            SetBkColor(dc, darkMode_ ? RGB(57, 59, 70) : RGB(255, 255, 255));
+            SetBkColor(dc, ui::popupColor(darkMode_));
             SetTextColor(dc, darkMode_ ? RGB(242, 244, 248) : RGB(27, 36, 49));
-            return reinterpret_cast<LRESULT>(panelBrush_);
+            return reinterpret_cast<LRESULT>(popupBrush_);
         }
-        case WM_ERASEBKGND: {
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            HBRUSH brush = CreateSolidBrush(darkMode_ ? RGB(57, 59, 70) : RGB(255, 255, 255));
-            FillRect(reinterpret_cast<HDC>(wParam), &client, brush);
-            DeleteObject(brush);
+        case WM_ERASEBKGND:
             return 1;
-        }
+        case WM_PRINTCLIENT:
+            drawDropdown(hwnd, reinterpret_cast<HDC>(wParam));
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd, &paint);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            HBRUSH background = CreateSolidBrush(darkMode_ ? RGB(57, 59, 70) : RGB(255, 255, 255));
-            FillRect(dc, &client, background);
-            DeleteObject(background);
-            drawDropdownScrollbar(hwnd, dc);
-            HPEN border = CreatePen(PS_SOLID, std::max(1, scaled(2)), RGB(39, 126, 255));
-            HGDIOBJ oldPen = SelectObject(dc, border);
-            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, 0, 0, client.right, client.bottom, scaled(10), scaled(10));
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(border);
+            drawDropdown(hwnd, dc);
             EndPaint(hwnd, &paint);
             return 0;
         }
@@ -3151,7 +3067,7 @@ class SolverApp {
     LRESULT handleGraphMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         switch (message) {
         case WM_SIZE: {
-            if (!graphCanvas_)
+            if (!graphCanvas_ || wParam == SIZE_MINIMIZED)
                 return 0;
             RECT client{};
             GetClientRect(hwnd, &client);
@@ -3185,22 +3101,19 @@ class SolverApp {
     LRESULT handleLogMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         switch (message) {
         case WM_SIZE: {
-            if (!logEdit_ || !logClearButton_)
+            if (!logEdit_ || !logClearButton_ || wParam == SIZE_MINIMIZED)
                 return 0;
             RECT client{};
             GetClientRect(hwnd, &client);
             const int width = std::max(scaled(320), static_cast<int>(client.right));
             const int height = std::max(scaled(240), static_cast<int>(client.bottom));
-            MoveWindow(logEdit_, scaled(16), scaled(16), width - scaled(32), height - scaled(82), TRUE);
-            MoveWindow(logClearButton_, scaled(16), height - scaled(52), scaled(138), scaled(36), TRUE);
+            MoveWindow(logEdit_, scaled(16), scaled(16), width - scaled(32), height - scaled(82), FALSE);
+            MoveWindow(logClearButton_, scaled(16), height - scaled(52), scaled(138), scaled(36), FALSE);
             MoveWindow(logImportButton_, width - scaled(292), height - scaled(52), scaled(132), scaled(36),
-                       TRUE);
+                       FALSE);
             MoveWindow(logExportButton_, width - scaled(148), height - scaled(52), scaled(132), scaled(36),
-                       TRUE);
-            roundControl(logEdit_, scaled(18));
-            roundControl(logClearButton_, scaled(18));
-            roundControl(logImportButton_, scaled(18));
-            roundControl(logExportButton_, scaled(18));
+                       FALSE);
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -3218,7 +3131,7 @@ class SolverApp {
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, darkMode_ ? RGB(232, 236, 242) : RGB(30, 42, 56));
-            SetBkColor(dc, darkMode_ ? RGB(36, 39, 51) : RGB(255, 255, 255));
+            SetBkColor(dc, ui::panelColor(darkMode_));
             return reinterpret_cast<LRESULT>(panelBrush_);
         }
         case WM_DRAWITEM:
@@ -3277,7 +3190,8 @@ class SolverApp {
             return 0;
         case WM_SIZE:
             closeDropdown();
-            layoutControls();
+            if (wParam != SIZE_MINIMIZED)
+                layoutControls();
             return 0;
         case WM_DPICHANGED: {
             const RECT suggested = *reinterpret_cast<RECT*>(lParam);
@@ -3318,7 +3232,12 @@ class SolverApp {
         case WM_ERASEBKGND: {
             RECT client{};
             GetClientRect(window_, &client);
-            FillRect(reinterpret_cast<HDC>(wParam), &client, backgroundBrush_);
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            FillRect(dc, &client, backgroundBrush_);
+            // 外框归主窗口背景绘制，不再用一个覆盖编辑区的禁用按钮模拟边框。
+            if (!IsRectEmpty(&inputBounds_) && RectVisible(dc, &inputBounds_))
+                ui::drawBox(dc, inputBounds_, scaledReal(ui::kRadius), ui::panelColor(darkMode_),
+                            ui::borderColor(darkMode_), ui::strokeWidth(scaledReal(1)));
             return 1;
         }
         case WM_GETMINMAXINFO: {
@@ -3358,7 +3277,10 @@ class SolverApp {
                 const int index = id - kMethodButtonBaseId;
                 if (index < static_cast<int>(methodSectionsZh_.size())) {
                     selectedMethod_ = index;
-                    refreshDisplayedResult();
+                    // 只更换推导过程，不覆盖已按窗口宽度分行的结果栏。
+                    SetWindowTextW(process_, localizedSolverOutput(methodSectionsZh_[index]).c_str());
+                    for (HWND button : methodButtons_)
+                        InvalidateRect(button, nullptr, FALSE);
                 }
             }
             return 0;
@@ -3367,12 +3289,13 @@ class SolverApp {
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, darkMode_ ? RGB(232, 236, 242) : RGB(30, 42, 56));
-            SetBkColor(dc, darkMode_ ? RGB(36, 39, 51) : RGB(255, 255, 255));
+            SetBkColor(dc, ui::panelColor(darkMode_));
             return reinterpret_cast<LRESULT>(panelBrush_);
         }
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             HWND control = reinterpret_cast<HWND>(lParam);
+            SetBkColor(dc, ui::backgroundColor(darkMode_));
             SetBkMode(dc, TRANSPARENT);
             const bool muted = control == subtitle_ || control == hint_ || control == syntax_ ||
                                control == methodLabel_ || control == approximation_;
@@ -3386,6 +3309,7 @@ class SolverApp {
             DeleteObject(titleFont_);
             DeleteObject(smallFont_);
             DeleteObject(panelBrush_);
+            DeleteObject(popupBrush_);
             DeleteObject(backgroundBrush_);
             PostQuitMessage(0);
             return 0;
@@ -3401,6 +3325,7 @@ class SolverApp {
     HFONT titleFont_{};
     HFONT smallFont_{};
     HBRUSH panelBrush_{};
+    HBRUSH popupBrush_{};
     HBRUSH backgroundBrush_{};
     bool darkMode_ = false;
     Language language_ = Language::Simplified;
@@ -3413,7 +3338,7 @@ class SolverApp {
     HWND angleUnitButton_{};
     HWND hint_{};
     HWND inputLabel_{};
-    HWND inputFrame_{};
+    RECT inputBounds_{};
     HWND input_{};
     HWND syntaxTitle_{};
     HWND syntax_{};

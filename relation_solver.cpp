@@ -319,8 +319,10 @@ std::wstring text(E e) {
         return text(e->a) + L" + " + text(e->b);
     }
     case Kind::Negate:
-        return L"-" + grouped(e->a, 4);
+        return L"-" + grouped(e->a, 2);
     case Kind::Multiply:
+        if (e->a->number && e->a->number->d == 1 && e->b->kind == Kind::Symbol)
+            return text(e->a) + text(e->b);
         return grouped(e->a, 3) + L"·" + grouped(e->b, 3);
     case Kind::Divide:
         return grouped(e->a, 2) + L"/" + grouped(e->b, 3);
@@ -445,22 +447,6 @@ std::optional<bool> truth(const Condition& c) {
     }
     return std::nullopt;
 }
-bool simplifyConditions(std::vector<Condition>& conditions) {
-    std::vector<Condition> result;
-    std::set<std::wstring> seen;
-    for (const auto& condition : conditions) {
-        const auto known = truth(condition);
-        if (known && !*known)
-            return false;
-        if (known)
-            continue;
-        if (seen.insert(text(condition)).second)
-            result.push_back(condition);
-    }
-    conditions = std::move(result);
-    return true;
-}
-
 struct Equation {
     E a, b;
     Op op = Op::Equal;
@@ -753,9 +739,18 @@ class Reader {
 struct Fraction {
     E n, d;
 };
+std::optional<Rational> proportionalFactor(E a, E b);
 Fraction fraction(E e) {
     if (e->kind == Kind::Add) {
         auto a = fraction(e->a), b = fraction(e->b);
+        // 同分母只相加分子，避免引入多余因子，使一次式被误判成二次式。
+        if (same(a.d, b.d))
+            return {add(a.n, b.n), a.d};
+        // 例如 2m+12 和 6+m 相差常数倍，也只保留一个分母。
+        if (!a.d->number && !b.d->number) {
+            if (const auto factor = proportionalFactor(a.d, b.d); factor && factor->n)
+                return {add(a.n, mul(number(*factor), b.n)), a.d};
+        }
         return {add(mul(a.n, b.d), mul(b.n, a.d)), mul(a.d, b.d)};
     }
     if (e->kind == Kind::Negate) {
@@ -827,6 +822,141 @@ std::optional<Polynomial> polynomial(E e, wchar_t target) {
     return {};
 }
 
+// 若只剩一个参数且各项都是精确数，按参数收集一次项和常数项。
+// 使用已有的多项式运算展开括号；含其他参数、根式或溢出时保留符号表达式。
+struct Affine {
+    Rational slope, constant;
+};
+std::optional<Affine> affine(E expression, wchar_t parameter) {
+    const auto p = polynomial(expression, parameter);
+    if (!p || p->size() > 2 || !(*p)[0]->number || (p->size() == 2 && !(*p)[1]->number))
+        return {};
+    return Affine{p->size() == 2 ? *(*p)[1]->number : Rational(0), *(*p)[0]->number};
+}
+
+// 判断两个一次式是否成比例。只比较精确有理数，不通过采样猜测公因子。
+std::optional<Rational> proportionalFactor(Affine a, Affine b) {
+    if (!b.slope.n)
+        return {};
+    const auto ratio = arithmetic(a.slope, Rational(b.slope.d, b.slope.n), true);
+    if (!ratio)
+        return {};
+    const auto constant = arithmetic(*ratio, b.constant, true);
+    if (!constant || constant->n != a.constant.n || constant->d != a.constant.d)
+        return {};
+    return ratio;
+}
+std::optional<Rational> proportionalFactor(E a, E b) {
+    for (wchar_t parameter : {L'x', L'y', L'z'}) {
+        if (contains(a, parameter) && contains(b, parameter)) {
+            const auto n = affine(a, parameter), d = affine(b, parameter);
+            if (n && d)
+                return proportionalFactor(*n, *d);
+            break;
+        }
+    }
+    return {};
+}
+
+E compactQuotient(E numerator, E denominator) {
+    for (wchar_t parameter : {L'x', L'y', L'z'}) {
+        if (!contains(numerator, parameter) && !contains(denominator, parameter))
+            continue;
+        const auto n = affine(numerator, parameter), d = affine(denominator, parameter);
+        if (!n || !d || (!d->slope.n && !d->constant.n))
+            break;
+        // 分母为零的情形仍由 polynomialRoots 单独处理，不能因约分而丢失。
+        if (const auto ratio = proportionalFactor(*n, *d))
+            return number(*ratio);
+
+        // 四个系数一起通分、约去数值公因子，令分母首项为正。
+        const Rational coefficients[] = {n->slope, n->constant, d->slope, d->constant};
+        std::int64_t scale = 1;
+        for (const auto& c : coefficients) {
+            const auto next = arithmetic(Rational(scale / std::gcd(scale, c.d)), Rational(c.d), true);
+            if (!next)
+                return divide(numerator, denominator);
+            scale = next->n;
+        }
+        std::int64_t values[4], common = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto next = arithmetic(coefficients[i], Rational(scale), true);
+            if (!next)
+                return divide(numerator, denominator);
+            values[i] = next->n;
+            common = std::gcd(common, values[i]);
+        }
+        if ((values[2] ? values[2] : values[3]) < 0)
+            common = -common;
+        for (auto& value : values)
+            value /= common;
+
+        E variable = symbol(std::wstring(1, parameter));
+        auto linear = [&](std::int64_t a, std::int64_t b) {
+            E term = mul(integer(a), variable);
+            return a < 0 && b > 0 ? add(integer(b), term) : add(term, integer(b));
+        };
+        E divisor = linear(values[2], values[3]);
+        if (values[0] <= 0 && values[1] <= 0)
+            return neg(divide(linear(-values[0], -values[1]), divisor));
+        return divide(linear(values[0], values[1]), divisor);
+    }
+    return divide(numerator, denominator);
+}
+
+// 将一次条件整理成“参数 = / ≠ 常数”。分式的分母非零条件单独保留，
+// 这样反代后仍能识别原式的禁值，并能排除要求同一个参数等于两个不同值的分支。
+bool simplifyConditions(std::vector<Condition>& conditions) {
+    std::vector<Condition> result;
+    std::set<std::wstring> seen;
+    auto keep = [&](Condition c) {
+        if (const auto known = truth(c))
+            return *known;
+        if (c.op == Op::Equal || c.op == Op::NotEqual) {
+            E difference = sub(c.a, c.b);
+            for (wchar_t parameter : {L'x', L'y', L'z'}) {
+                if (!contains(difference, parameter))
+                    continue;
+                const auto line = affine(difference, parameter);
+                if (!line)
+                    break;
+                if (!line->slope.n)
+                    return (line->constant.n == 0) == (c.op == Op::Equal);
+                E value = divide(neg(number(line->constant)), number(line->slope));
+                if (!value->number)
+                    break;
+                c = {symbol(std::wstring(1, parameter)), c.op, value};
+                for (const auto& prior : result) {
+                    if (!same(prior.a, c.a) || !prior.b || !prior.b->number)
+                        continue;
+                    if (prior.op == Op::Equal && !truth({prior.b, c.op, value}).value_or(true))
+                        return false;
+                    if (c.op == Op::Equal && !truth({value, prior.op, prior.b}).value_or(true))
+                        return false;
+                }
+                break;
+            }
+        }
+        if (seen.insert(text(c)).second)
+            result.push_back(c);
+        return true;
+    };
+    for (const auto& c : conditions) {
+        if (c.op == Op::Equal || c.op == Op::NotEqual) {
+            const auto f = fraction(sub(c.a, c.b));
+            if (!is(f.d, 1)) {
+                if (!keep({f.d, Op::NotEqual, integer(0)}) || !keep({f.n, c.op, integer(0)}))
+                    return false;
+                continue;
+            }
+        }
+        if (!keep(c))
+            return false;
+    }
+    conditions = std::move(result);
+    return true;
+}
+
 struct Case {
     E value;
     std::vector<Condition> conditions;
@@ -850,7 +980,7 @@ Cases polynomialRoots(Polynomial p, bool complex) {
     const E a = p.back();
     Cases result;
     if (p.size() == 2) {
-        append(result, {{divide(neg(p[0]), a), {}, false}}, {{a, Op::NotEqual, integer(0)}});
+        append(result, {{compactQuotient(neg(p[0]), a), {}, false}}, {{a, Op::NotEqual, integer(0)}});
     } else {
         E delta = sub(power(p[1], integer(2)), mul(integer(4), mul(a, p[0])));
         std::vector<Condition> conditions{{a, Op::NotEqual, integer(0)}};
@@ -891,6 +1021,15 @@ class Isolator {
             return Cases{{{}, {{left, Op::Equal, right}}, true}};
         if (left->kind == Kind::Symbol && l && !r)
             return Cases{{right, {}, false}};
+        // 分式先整体通分，避免逐项移项后产生嵌套分母。原始定义域仍由调用方检查。
+        if (!depth && !r) {
+            const auto f = fraction(sub(left, right));
+            if (!is(f.d, 1)) {
+                const auto p = polynomial(f.n, target_);
+                if (p && p->size() <= 2)
+                    return polynomialRoots(*p, complex_);
+            }
+        }
         if (!r) {
             const bool a = left->a && contains(left->a, target_), b = left->b && contains(left->b, target_);
             if (left->kind == Kind::Negate)

@@ -25,6 +25,7 @@ constexpr int kLineClickedNotification = 1;
 
 bool registerClass(HINSTANCE instance);
 void setDarkMode(HWND window, bool darkMode);
+void setScale(HWND window, float scale);
 void setMaxVisualLines(HWND window, int maxVisualLines);
 int lastClickedLine(HWND window);
 void setClickableLineGroups(HWND window, const std::vector<std::pair<int, int>>& groups);

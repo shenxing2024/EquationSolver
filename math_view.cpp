@@ -2,6 +2,7 @@
 // 控件自行管理滚动位置、暗色主题、复制操作和紧凑行距。
 
 #include "math_view.h"
+#include "ui_style.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,10 +34,22 @@ struct Element {
     bool outsideNegative = false;
 };
 
+struct PositionedElement {
+    Element element;
+    int x, y, height;
+};
+
 struct ViewState {
     std::wstring text;
     HFONT font = nullptr;
     bool darkMode = false;
+    float scale = 1.0f;
+    int scaled(int pixels) const {
+        return static_cast<int>(std::lround(pixels * scale));
+    }
+    int layoutWidth = -1;
+    int baseHeight = 0;
+    std::vector<PositionedElement> layout;
     int scrollY = 0;
     int contentHeight = 0;
     bool dragging = false;
@@ -47,10 +60,6 @@ struct ViewState {
     std::vector<std::pair<int, int>> clickableLineGroups;
     int hoveredGroup = -1;
 };
-
-COLORREF backgroundColor(const ViewState& state) {
-    return state.darkMode ? RGB(31, 35, 42) : RGB(255, 255, 255);
-}
 
 COLORREF textColor(const ViewState& state) {
     return state.darkMode ? RGB(232, 236, 242) : RGB(35, 44, 55);
@@ -383,22 +392,25 @@ std::vector<std::wstring> splitLines(const std::wstring& text) {
     return lines;
 }
 
-int layoutAndDraw(ViewState& state, HDC dc, const RECT& client, bool draw, bool hasScrollbar,
-                  int maxVisualLines, bool plainText) {
+// 布局只依赖内容、字体、比例和宽度；按文档坐标缓存，换色与滚动均不重新断行。
+void layoutText(ViewState& state, HDC dc, int width, bool hasScrollbar, bool plainText) {
+    if (state.layoutWidth == width)
+        return;
+    state.layoutWidth = width;
+    state.layout.clear();
+    state.lineBounds.clear();
     HFONT font = state.font ? state.font : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     HGDIOBJ oldFont = SelectObject(dc, font);
-    const int oldBackgroundMode = SetBkMode(dc, TRANSPARENT);
     TEXTMETRICW metrics{};
     GetTextMetricsW(dc, &metrics);
-    const int baseHeight = metrics.tmHeight;
-    const int right = client.right - (hasScrollbar ? kScrollbarWidth : 0) - kPaddingX;
-    const int availableWidth = std::max(80, right - kPaddingX);
-    int y = kPaddingY - state.scrollY;
+    const int baseHeight = state.baseHeight = metrics.tmHeight;
+    const int padding = state.scaled(kPaddingX);
+    const int right = width - (hasScrollbar ? state.scaled(kScrollbarWidth) : 0) - padding;
+    const int maxVisualLines = state.maxVisualLines;
+    int y = state.scaled(kPaddingY);
     int visualLines = 0;
     bool limitReached = false;
 
-    if (!draw)
-        state.lineBounds.clear();
     const auto lines = splitLines(state.text);
     for (size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
         if (visualLines >= maxVisualLines)
@@ -410,11 +422,10 @@ int layoutAndDraw(ViewState& state, HDC dc, const RECT& client, bool draw, bool 
         int lineHeight = baseHeight + 3;
         for (const auto& element : elements)
             lineHeight = std::max(lineHeight, measureElement(dc, element, baseHeight).height);
-        int x = kPaddingX;
+        int x = padding;
         if (elements.empty()) {
             y += std::max(6, baseHeight / 2);
-            if (!draw)
-                state.lineBounds.push_back({logicalLineTop, y});
+            state.lineBounds.push_back({logicalLineTop, y});
             continue;
         }
         for (const auto& element : elements) {
@@ -423,17 +434,16 @@ int layoutAndDraw(ViewState& state, HDC dc, const RECT& client, bool draw, bool 
                 for (wchar_t ch : element.first) {
                     const std::wstring candidate = chunk + ch;
                     const int candidateWidth = measureText(dc, candidate);
-                    if (!chunk.empty() && x + candidateWidth > kPaddingX + availableWidth) {
-                        if (draw)
-                            drawElement(dc, {ElementKind::Text, chunk, L""}, x, y, lineHeight, baseHeight,
-                                        textColor(state));
+                    if ((!chunk.empty() || x > padding) && x + candidateWidth > right) {
+                        if (!chunk.empty())
+                            state.layout.push_back({{ElementKind::Text, chunk, L""}, x, y, lineHeight});
                         ++visualLines;
                         if (visualLines >= maxVisualLines) {
                             limitReached = true;
                             break;
                         }
                         y += lineHeight;
-                        x = kPaddingX;
+                        x = padding;
                         chunk.assign(1, ch);
                     } else {
                         chunk = candidate;
@@ -442,52 +452,51 @@ int layoutAndDraw(ViewState& state, HDC dc, const RECT& client, bool draw, bool 
                 if (limitReached)
                     break;
                 if (!chunk.empty()) {
-                    const int width = measureText(dc, chunk);
-                    if (draw)
-                        drawElement(dc, {ElementKind::Text, chunk, L""}, x, y, lineHeight, baseHeight,
-                                    textColor(state));
-                    x += width;
+                    state.layout.push_back({{ElementKind::Text, chunk, L""}, x, y, lineHeight});
+                    x += measureText(dc, chunk);
                 }
             } else {
                 const auto elementMetrics = measureElement(dc, element, baseHeight);
-                if (x > kPaddingX && x + elementMetrics.width > right) {
+                if (x > padding && x + elementMetrics.width > right) {
                     ++visualLines;
                     if (visualLines >= maxVisualLines) {
                         limitReached = true;
                         break;
                     }
                     y += lineHeight;
-                    x = kPaddingX;
+                    x = padding;
                 }
-                if (draw)
-                    drawElement(dc, element, x, y, lineHeight, baseHeight, textColor(state));
+                state.layout.push_back({element, x, y, lineHeight});
                 x += elementMetrics.width;
             }
         }
-        if (limitReached)
+        state.lineBounds.push_back({logicalLineTop, y + lineHeight});
+        if (limitReached) {
+            y += lineHeight;
             break;
+        }
         ++visualLines;
         y += lineHeight;
-        if (!draw)
-            state.lineBounds.push_back({logicalLineTop, y});
     }
     SelectObject(dc, oldFont);
-    SetBkMode(dc, oldBackgroundMode);
-    return y + state.scrollY + kPaddingY;
+    state.contentHeight = y + state.scaled(kPaddingY);
 }
 
 RECT thumbRect(const ViewState& state, const RECT& client) {
-    const int trackTop = kArrowHeight;
+    const int trackTop = state.scaled(kArrowHeight);
     const int clientHeight = static_cast<int>(client.bottom);
-    const int trackHeight = std::max(1, clientHeight - 2 * kArrowHeight);
+    const int trackHeight = std::max(1, clientHeight - 2 * trackTop);
     const int viewport = std::max(1, clientHeight);
-    const int thumbHeight = state.contentHeight <= viewport
-                                ? trackHeight
-                                : std::max(28, trackHeight * viewport / state.contentHeight);
+    const int thumbHeight =
+        state.contentHeight <= viewport
+            ? trackHeight
+            : std::min(trackHeight,
+                       std::max(state.scaled(28), MulDiv(trackHeight, viewport, state.contentHeight)));
     const int maxScroll = std::max(0, state.contentHeight - viewport);
     const int travel = std::max(0, trackHeight - thumbHeight);
-    const int thumbTop = trackTop + (maxScroll == 0 ? 0 : travel * state.scrollY / maxScroll);
-    return {client.right - 12, thumbTop, client.right - 4, thumbTop + thumbHeight};
+    const int thumbTop = trackTop + (maxScroll == 0 ? 0 : MulDiv(travel, state.scrollY, maxScroll));
+    return {client.right - state.scaled(12), thumbTop, client.right - state.scaled(4),
+            thumbTop + thumbHeight};
 }
 
 void clampScroll(ViewState& state, const RECT& client) {
@@ -496,34 +505,14 @@ void clampScroll(ViewState& state, const RECT& client) {
 }
 
 void drawScrollbar(HDC dc, const RECT& client, const ViewState& state) {
-    // 滑块长度按“可见高度 / 内容高度”计算，并沿用界面的圆角视觉样式。
-    RECT track{client.right - kScrollbarWidth, 0, client.right, client.bottom};
-    HBRUSH trackBrush = CreateSolidBrush(state.darkMode ? RGB(27, 30, 36) : RGB(250, 250, 250));
-    FillRect(dc, &track, trackBrush);
-    DeleteObject(trackBrush);
-
-    const COLORREF accent = state.darkMode ? RGB(155, 160, 168) : RGB(105, 108, 112);
-    HPEN pen = CreatePen(PS_SOLID, 1, accent);
-    HBRUSH brush = CreateSolidBrush(accent);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    POINT up[]{{client.right - 8, 4}, {client.right - 12, 10}, {client.right - 4, 10}};
-    POINT down[]{{client.right - 12, client.bottom - 10},
-                 {client.right - 4, client.bottom - 10},
-                 {client.right - 8, client.bottom - 4}};
-    Polygon(dc, up, 3);
-    Polygon(dc, down, 3);
-    if (state.contentHeight > client.bottom) {
-        const RECT thumb = thumbRect(state, client);
-        RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, 8, 8);
-    }
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    RECT track{client.right - state.scaled(kScrollbarWidth), 0, client.right, client.bottom};
+    const RECT thumb = thumbRect(state, client);
+    ui::drawScrollbar(dc, track, state.contentHeight > client.bottom ? &thumb : nullptr, state.darkMode,
+                      state.scale);
 }
 
 int lineAtPoint(const ViewState& state, int y) {
+    y += state.scrollY;
     for (size_t index = 0; index < state.lineBounds.size(); ++index) {
         const auto [top, bottom] = state.lineBounds[index];
         if (y >= top && y < bottom)
@@ -549,20 +538,47 @@ void drawHoveredGroup(HDC dc, const RECT& client, const ViewState& state, bool h
     const auto [first, last] = state.clickableLineGroups[static_cast<size_t>(state.hoveredGroup)];
     if (first < 0 || last < first || last >= static_cast<int>(state.lineBounds.size()))
         return;
-    RECT card{5, state.lineBounds[static_cast<size_t>(first)].first + 2,
-              client.right - (hasScrollbar ? kScrollbarWidth : 0) - 5,
-              state.lineBounds[static_cast<size_t>(last)].second - 2};
+    const int inset = state.scaled(5);
+    RECT card{inset, state.lineBounds[static_cast<size_t>(first)].first - state.scrollY + state.scaled(2),
+              client.right - (hasScrollbar ? state.scaled(kScrollbarWidth) : 0) - inset,
+              state.lineBounds[static_cast<size_t>(last)].second - state.scrollY - state.scaled(2)};
     if (card.bottom <= 0 || card.top >= client.bottom)
         return;
-    HBRUSH fill = CreateSolidBrush(state.darkMode ? RGB(35, 45, 62) : RGB(247, 250, 255));
-    HPEN border = CreatePen(PS_SOLID, 2, RGB(55, 126, 255));
-    HGDIOBJ oldBrush = SelectObject(dc, fill);
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    RoundRect(dc, card.left, card.top, card.right, card.bottom, 10, 10);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(border);
-    DeleteObject(fill);
+    ui::drawBox(dc, card, 6 * state.scale, state.darkMode ? RGB(35, 45, 62) : RGB(247, 250, 255),
+                RGB(55, 126, 255), std::max(1.0f, 1.5f * state.scale));
+}
+
+void paint(HWND window, HDC dc, ViewState& state) {
+    RECT client{};
+    GetClientRect(window, &client);
+    if (!dc || IsRectEmpty(&client))
+        return;
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    const bool scroll = (style & kVerticalScroll) != 0;
+    const bool plain = (style & kPlainText) != 0;
+    layoutText(state, dc, client.right, scroll, plain);
+    if (!scroll)
+        state.scrollY = 0;
+    clampScroll(state, client);
+
+    ui::BufferedPaint buffer(dc, client);
+    HDC memory = buffer.dc();
+    HBRUSH background = CreateSolidBrush(ui::panelColor(state.darkMode));
+    FillRect(memory, &client, background);
+    DeleteObject(background);
+    drawHoveredGroup(memory, client, state, scroll);
+    SelectObject(memory, state.font ? state.font : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(memory, TRANSPARENT);
+    for (const auto& part : state.layout) {
+        const int top = part.y - state.scrollY;
+        if (top >= client.bottom)
+            break;
+        if (top + part.height > 0)
+            drawElement(memory, part.element, part.x, top, part.height, state.baseHeight, textColor(state));
+    }
+    if (scroll)
+        drawScrollbar(memory, client, state);
+    ui::drawPanelFrame(memory, client, state.darkMode, state.scale);
 }
 
 void copyTextToClipboard(HWND window, const std::wstring& text) {
@@ -595,6 +611,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     switch (message) {
     case WM_SETTEXT:
         state->text = lParam ? reinterpret_cast<const wchar_t*>(lParam) : L"";
+        state->layoutWidth = -1;
         state->scrollY = 0;
         state->lineBounds.clear();
         state->hoveredGroup = -1;
@@ -614,14 +631,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_SETFONT:
         state->font = reinterpret_cast<HFONT>(wParam);
+        state->layoutWidth = -1;
         if (lParam)
             InvalidateRect(window, nullptr, TRUE);
         return 0;
     case kSetDarkMode:
-        state->darkMode = wParam != 0;
-        InvalidateRect(window, nullptr, TRUE);
+        if (state->darkMode != (wParam != 0)) {
+            state->darkMode = wParam != 0;
+            InvalidateRect(window, nullptr, FALSE);
+        }
         return 0;
     case kSetMaxVisualLines:
+        state->layoutWidth = -1;
         state->maxVisualLines =
             wParam == 0 ? std::numeric_limits<int>::max() : std::max(1, static_cast<int>(wParam));
         InvalidateRect(window, nullptr, TRUE);
@@ -637,57 +658,25 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_PRINTCLIENT:
+        paint(window, reinterpret_cast<HDC>(wParam), *state);
+        return 0;
     case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        RECT client{};
-        GetClientRect(window, &client);
-        HDC memoryDc = CreateCompatibleDC(dc);
-        HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
-        HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
-        HBRUSH background = CreateSolidBrush(backgroundColor(*state));
-        FillRect(memoryDc, &client, background);
-        DeleteObject(background);
-        const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
-        const bool hasScrollbar = (style & kVerticalScroll) != 0;
-        const bool plainText = (style & kPlainText) != 0;
-        const int maxVisualLines = state->maxVisualLines;
-        if (!hasScrollbar)
-            state->scrollY = 0;
-        state->contentHeight =
-            layoutAndDraw(*state, memoryDc, client, false, hasScrollbar, maxVisualLines, plainText);
-        clampScroll(*state, client);
-        drawHoveredGroup(memoryDc, client, *state, hasScrollbar);
-        layoutAndDraw(*state, memoryDc, client, true, hasScrollbar, maxVisualLines, plainText);
-        if (hasScrollbar)
-            drawScrollbar(memoryDc, client, *state);
-        HPEN borderPen = CreatePen(PS_SOLID, 1, state->darkMode ? RGB(70, 76, 87) : RGB(205, 211, 220));
-        HGDIOBJ oldPen = SelectObject(memoryDc, borderPen);
-        HGDIOBJ oldBrush = SelectObject(memoryDc, GetStockObject(NULL_BRUSH));
-        RoundRect(memoryDc, 0, 0, client.right, client.bottom, 18, 18);
-        SelectObject(memoryDc, oldBrush);
-        SelectObject(memoryDc, oldPen);
-        DeleteObject(borderPen);
-        BitBlt(dc, 0, 0, client.right, client.bottom, memoryDc, 0, 0, SRCCOPY);
-        SelectObject(memoryDc, oldBitmap);
-        DeleteObject(bitmap);
-        DeleteDC(memoryDc);
-        EndPaint(window, &paint);
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window, &ps);
+        paint(window, dc, *state);
+        EndPaint(window, &ps);
         return 0;
     }
-    case WM_SIZE: {
-        RECT client{};
-        GetClientRect(window, &client);
-        HRGN region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, 18, 18);
-        SetWindowRgn(window, region, TRUE);
+    case WM_SIZE:
+        InvalidateRect(window, nullptr, FALSE);
         return 0;
-    }
     case WM_MOUSEWHEEL: {
         if ((GetWindowLongPtrW(window, GWL_STYLE) & kVerticalScroll) == 0)
             return 0;
         RECT client{};
         GetClientRect(window, &client);
-        state->scrollY -= GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA * kScrollStep;
+        state->scrollY -= GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA * state->scaled(kScrollStep);
         clampScroll(*state, client);
         InvalidateRect(window, nullptr, FALSE);
         return 0;
@@ -698,13 +687,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         GetClientRect(window, &client);
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
-        if ((GetWindowLongPtrW(window, GWL_STYLE) & kVerticalScroll) && x >= client.right - kScrollbarWidth) {
+        if ((GetWindowLongPtrW(window, GWL_STYLE) & kVerticalScroll) &&
+            x >= client.right - state->scaled(kScrollbarWidth)) {
             const RECT thumb = thumbRect(*state, client);
             POINT point{x, y};
-            if (y < kArrowHeight)
-                state->scrollY -= kScrollStep;
-            else if (y >= client.bottom - kArrowHeight)
-                state->scrollY += kScrollStep;
+            if (y < state->scaled(kArrowHeight))
+                state->scrollY -= state->scaled(kScrollStep);
+            else if (y >= client.bottom - state->scaled(kArrowHeight))
+                state->scrollY += state->scaled(kScrollStep);
             else if (PtInRect(&thumb, point)) {
                 state->dragging = true;
                 state->dragOffset = y - thumb.top;
@@ -740,14 +730,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             RECT client{};
             GetClientRect(window, &client);
             const int clientHeight = static_cast<int>(client.bottom);
-            const int trackHeight = std::max(1, clientHeight - 2 * kArrowHeight);
+            const int arrowHeight = state->scaled(kArrowHeight);
+            const int trackHeight = std::max(1, clientHeight - 2 * arrowHeight);
             const RECT thumb = thumbRect(*state, client);
             const int thumbHeight = thumb.bottom - thumb.top;
             const int travel = std::max(1, trackHeight - thumbHeight);
             const int position =
-                std::clamp(GET_Y_LPARAM(lParam) - state->dragOffset - kArrowHeight, 0, travel);
+                std::clamp(GET_Y_LPARAM(lParam) - state->dragOffset - arrowHeight, 0, travel);
             const int maxScroll = std::max(0, state->contentHeight - clientHeight);
-            state->scrollY = position * maxScroll / travel;
+            state->scrollY = MulDiv(position, maxScroll, travel);
             InvalidateRect(window, nullptr, FALSE);
         } else if ((GetWindowLongPtrW(window, GWL_STYLE) & kClickableLines) != 0) {
             const int hovered = groupForLine(*state, lineAtPoint(*state, GET_Y_LPARAM(lParam)));
@@ -782,9 +773,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return DefWindowProcW(window, message, wParam, lParam);
         }
         if (wParam == VK_UP)
-            state->scrollY -= kScrollStep;
+            state->scrollY -= state->scaled(kScrollStep);
         else if (wParam == VK_DOWN)
-            state->scrollY += kScrollStep;
+            state->scrollY += state->scaled(kScrollStep);
         else if (wParam == VK_PRIOR)
             state->scrollY -= client.bottom;
         else if (wParam == VK_NEXT)
@@ -823,6 +814,15 @@ void setDarkMode(HWND window, bool darkMode) {
     SendMessageW(window, kSetDarkMode, darkMode ? 1 : 0, 0);
 }
 
+void setScale(HWND window, float scale) {
+    auto* state = reinterpret_cast<ViewState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (state && state->scale != scale) {
+        state->scale = scale;
+        state->layoutWidth = -1;
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
 void setMaxVisualLines(HWND window, int maxVisualLines) {
     SendMessageW(window, kSetMaxVisualLines, static_cast<WPARAM>(std::max(0, maxVisualLines)), 0);
 }
@@ -854,21 +854,23 @@ int preferredWidth(HWND window) {
     }
     SelectObject(dc, oldFont);
     ReleaseDC(window, dc);
-    return maximum + 2 * kPaddingX + 2;
+    return maximum + 2 * state->scaled(kPaddingX) + 2;
 }
 
 int requiredHeight(HWND window, int width, int maxVisualLines) {
     auto* state = reinterpret_cast<ViewState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (!state || width <= 0)
         return 0;
-    ViewState copy = *state;
-    copy.scrollY = 0;
+    ViewState copy;
+    copy.text = state->text;
+    copy.font = state->font;
+    copy.scale = state->scale;
+    copy.maxVisualLines = maxVisualLines;
     HDC dc = GetDC(window);
-    RECT virtualClient{0, 0, width, 10000};
     const bool plainText = (GetWindowLongPtrW(window, GWL_STYLE) & kPlainText) != 0;
-    const int height = layoutAndDraw(copy, dc, virtualClient, false, false, maxVisualLines, plainText);
+    layoutText(copy, dc, width, false, plainText);
     ReleaseDC(window, dc);
-    return height + 2;
+    return copy.contentHeight + 2;
 }
 
 } // namespace mathview

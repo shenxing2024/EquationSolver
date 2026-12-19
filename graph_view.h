@@ -29,5 +29,6 @@ struct GraphRequest {
 bool registerClass(HINSTANCE instance);
 void setData(HWND window, const GraphRequest& request);
 void setDarkMode(HWND window, bool darkMode);
+void setScale(HWND window, float scale);
 
 } // namespace graphview
